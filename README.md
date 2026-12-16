@@ -106,3 +106,11 @@ app/src/main/res/raw/
 
 - 本应用需要 Root 权限来安装守护脚本与启停 CMFA；请自行评估 Root 与代理使用风险。
 - 守护进程为原生 root 进程，卸载应用前请先在界面「移除开机自启」以清理脚本。
+
+## 实验性 Web3 加速器后端（0.1.3 / build 102）
+
+- 包名：`com.web3jsq.web3jsq`。基于上传的 arm64 APK 静态分析，连接走快捷设置所用的 `QuickActionActivity` / `com.web3jsq.quick.CONNECT`；断开走通知所用的 `VpnDisconnectReceiver`，不是直接强杀进程。两者均未导出，需要用户已授权的本机 Root；未修改第三方 APK。
+- 默认后端仍为 CMFA。首次请手动打开 Web3 加速器，登录、选择线路并确认 VPN 可正常连接/断开。停止旧守护、断开原 VPN，选择 Web3 后端，按需授权 VPN，先测试启动与停止，再重新安装守护脚本。切换后端须停守护。旧守护不会自动换成新脚本。
+- Flutter 冷启动可能打开主界面，不能保证无界面跳转。当前未做真机验证。Root 指令返回不代表连接成功；守护仅在 Android connectivity dump 能识别所选 VPN UID 和接口时记录建立成功。无法归属的 VPN 不会被自动停止，也不会主动替换已有 VPN。不同 ROM 的 dumpsys 格式可能需要进一步适配。
+- 所有权只保留在守护进程本次运行内；重启守护不会认领手动开启或既有 VPN。启动请求后短时间内建立的同一 VPN 视为本守护启动（无法区分同时手动连接）。
+- 真机验收：测试冷/热启动、通知断开、手动 VPN 不被关闭、其他 VPN 不被替换、宽限期高流量延时、重复启动节流及 CMFA 回归；若不能识别接口，记录 `dumpsys connectivity` 中相关 VPN NetworkAgentInfo（删除不相关数据）以进一步适配。

@@ -23,30 +23,43 @@ object CmfaControl {
         false
     }
 
+    fun backend(context: Context): String =
+        if (context.getSharedPreferences(Consts.PREFS_NAME, Context.MODE_PRIVATE)
+                .getString(Consts.KEY_BACKEND, Consts.BACKEND_CMFA) == Consts.BACKEND_WEB3)
+            Consts.BACKEND_WEB3 else Consts.BACKEND_CMFA
+
     private fun controlIntent(action: String): Intent =
         Intent(action)
             .setClassName(Consts.CMFA_PKG, Consts.CMFA_ACTIVITY)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
     fun startDirect(context: Context): Boolean = try {
-        context.startActivity(controlIntent(Consts.CMFA_ACTION_START))
-        true
+        if (backend(context) == Consts.BACKEND_WEB3) false else {
+            context.startActivity(controlIntent(Consts.CMFA_ACTION_START))
+            true
+        }
     } catch (e: Exception) {
         Log.w("AutoProxyLSP", "startDirect failed", e)
         false
     }
 
-    fun startViaRoot(): Boolean =
-        shell("am start -n ${Consts.CMFA_PKG}/${Consts.CMFA_ACTIVITY} -a ${Consts.CMFA_ACTION_START}")
+    fun startViaRoot(context: Context): Boolean =
+        if (backend(context) == Consts.BACKEND_WEB3)
+            shell("am start --user current -n ${Consts.WEB3_PKG}/${Consts.WEB3_ACTIVITY} -a ${Consts.WEB3_ACTION_START}")
+        else shell("am start --user current -n ${Consts.CMFA_PKG}/${Consts.CMFA_ACTIVITY} -a ${Consts.CMFA_ACTION_START}")
 
-    fun stopViaRoot(): Boolean =
-        shell("am start -n ${Consts.CMFA_PKG}/${Consts.CMFA_ACTIVITY} -a ${Consts.CMFA_ACTION_STOP}")
+    fun stopViaRoot(context: Context): Boolean =
+        if (backend(context) == Consts.BACKEND_WEB3)
+            shell("am broadcast --user current -n ${Consts.WEB3_PKG}/${Consts.WEB3_STOP_RECEIVER}")
+        else shell("am start --user current -n ${Consts.CMFA_PKG}/${Consts.CMFA_ACTIVITY} -a ${Consts.CMFA_ACTION_STOP}")
 
     fun startWatchdog(): Boolean =
         shell("am start-foreground-service -n ${Consts.MODULE_PKG}/${Consts.WATCHDOG_CLASS}")
 
-    fun grantVpnPermission(): Boolean =
-        shell("appops set ${Consts.CMFA_PKG} ACTIVATE_VPN allow")
+    fun grantVpnPermission(context: Context): Boolean {
+        val pkg = if (backend(context) == Consts.BACKEND_WEB3) Consts.WEB3_PKG else Consts.CMFA_PKG
+        return shell("appops set --user current $pkg ACTIVATE_VPN allow")
+    }
 
     fun writeDaemonConf(context: Context) {
         try {
@@ -57,9 +70,9 @@ object CmfaControl {
             val grace = prefs.getInt(Consts.KEY_GRACE_SEC, Consts.DEFAULT_GRACE_SEC)
             val idle = prefs.getInt(Consts.KEY_IDLE_KBPS, Consts.DEFAULT_IDLE_KBPS)
             val onlyOurs = if (prefs.getBoolean(Consts.KEY_ONLY_OURS, true)) "1" else "0"
-            File(context.filesDir, CONF_NAME).writeText(
-                "enabled=$enabled\ntargets=$targets\ngrace=$grace\nidle=$idle\nonlyours=$onlyOurs\n"
-            )
+            val temp = File(context.filesDir, "$CONF_NAME.tmp")
+            temp.writeText("enabled=$enabled\ntargets=$targets\ngrace=$grace\nidle=$idle\nonlyours=$onlyOurs\nbackend=${backend(context)}\n")
+            check(temp.renameTo(File(context.filesDir, CONF_NAME))) { "Unable to replace daemon config" }
         } catch (e: Exception) {
             Log.w("AutoProxyLSP", "writeDaemonConf failed", e)
         }
