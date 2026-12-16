@@ -86,7 +86,14 @@ class WatchdogService : Service() {
         val text = when {
             fg.isNotEmpty() -> {
                 val names = fg.split(" ").filter { it.isNotEmpty() }.joinToString("、") { label(it) }
-                if (proxy) "代理运行中 · $names 前台" else "等待代理连接 · $names 前台"
+                when {
+                    proxy -> "代理运行中 · $names 前台"
+                    state["vpn_present"] == "1" -> "检测到 VPN，归属待确认"
+                    (state["pending_until"]?.toLongOrNull() ?: 0L) > System.currentTimeMillis() / 1000L ->
+                        "等待代理连接 · $names 前台"
+                    state["attempted"] == "1" -> "连接未确认 · 请检查代理"
+                    else -> "代理监控中 · $names 前台"
+                }
             }
             inGrace && rate > 0 -> "后台流量 $rate KB/s · 保持代理"
             inGrace -> "空闲确认中 · ${remain}s 后关闭代理"
