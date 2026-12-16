@@ -1,161 +1,176 @@
 #!/system/bin/sh
-# AutoProxyLSP root control daemon: foreground polling + proxy start/grace/idle/stop.
-# Runs as a native root process (immune to HyperOS app freezing/killing).
-
+# Experimental dual backend. Treat unknown VPN ownership as unsafe to control.
 PIDFILE=/data/local/tmp/autoproxy_lsp.pid
 if [ -f "$PIDFILE" ]; then
   oldpid=$(cat "$PIDFILE" 2>/dev/null)
   if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then exit 0; fi
 fi
 echo $$ > "$PIDFILE"
-
-if [ "$(getprop sys.boot_completed)" != "1" ]; then
-  while [ "$(getprop sys.boot_completed)" != "1" ]; do sleep 5; done
+if [ "$(getprop sys.boot_completed)" != 1 ]; then
+  while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 5; done
   sleep 15
 fi
-
 CONF=/data/data/com.autoproxy.lsp/files/autoproxy.conf
 STATE=/data/local/tmp/autoproxy_lsp.state
-OURS=/data/local/tmp/autoproxy_ours
 LOG=/data/data/com.autoproxy.lsp/files/run.log
 WD=com.autoproxy.lsp/com.autoproxy.lsp.WatchdogService
-CMFA=com.github.metacubex.clash.meta/com.github.kr328.clash.ExternalControlActivity
-START=com.github.metacubex.clash.meta.action.START_CLASH
-STOP=com.github.metacubex.clash.meta.action.STOP_CLASH
-
-ever=0
-ingrace=0
-deadline=0
-lastbytes=-1
-lasttime=0
-rate=0
-ours=$(cat "$OURS" 2>/dev/null)
-[ -n "$ours" ] || ours=0
-fg=""
-prev=""
-
+previous_backend=""
+ever=0; ingrace=0; deadline=0; lastbytes=-1; lasttime=0; lastiface=""; rate=0
+ours=0; owned_id=""; pending_until=0; retry_at=0; stop_retry_at=0
+fg=""; prev=""
 log() { echo "$(date '+%m-%d %H:%M:%S') [I] $1" >> "$LOG" 2>/dev/null; }
-
-label() {
-  case "$1" in
-    com.google.android.apps.bard) echo "Gemini" ;;
-    com.openai.chatgpt) echo "ChatGPT" ;;
-    *) echo "$1" ;;
+read_conf() {
+  enabled=1; targets="com.google.android.apps.bard com.openai.chatgpt"; grace=60; idle=20; onlyours=1; backend=cmfa
+  if [ -f "$CONF" ]; then
+    v=$(grep '^enabled=' "$CONF" | cut -d= -f2); [ -n "$v" ] && enabled="$v"
+    v=$(grep '^targets=' "$CONF"); [ -n "$v" ] && targets=$(echo "$v" | cut -d= -f2-)
+    v=$(grep '^grace=' "$CONF" | cut -d= -f2); case "$v" in ''|*[!0-9]*) ;; *) grace="$v";; esac
+    v=$(grep '^idle=' "$CONF" | cut -d= -f2); case "$v" in ''|*[!0-9]*) ;; *) idle="$v";; esac
+    v=$(grep '^onlyours=' "$CONF" | cut -d= -f2); [ "$v" = 0 ] && onlyours=0
+    v=$(grep '^backend=' "$CONF" | cut -d= -f2); [ "$v" = web3 ] && backend=web3
+  fi
+  case "$backend" in
+    web3)
+      pkg=com.web3jsq.web3jsq
+      component=$pkg/com.web3jsq.web3jsq.QuickActionActivity
+      start_action=com.web3jsq.quick.CONNECT
+      stop_action=com.web3jsq.quick.DISCONNECT ;;
+    *)
+      pkg=com.github.metacubex.clash.meta
+      component=$pkg/com.github.kr328.clash.ExternalControlActivity
+      start_action=com.github.metacubex.clash.meta.action.START_CLASH
+      stop_action=com.github.metacubex.clash.meta.action.STOP_CLASH ;;
   esac
 }
-
-vpn_up() { ip addr show tun0 >/dev/null 2>&1; }
-
+# Connectivity dump varies by Android version: unknown => no automatic actions.
+refresh_vpn() {
+  vpn_status=unknown; iface=""; vpn_id=""
+  dump=$(dumpsys connectivity 2>/dev/null) || return
+  echo "$dump" | grep -q 'Current Networks:' || return
+  agents=$(printf '%s\n' "$dump" | grep 'NetworkAgentInfo{' | grep -E 'Transports: ([A-Z_]+\|)*VPN([|[:space:]]|$)')
+  if [ -z "$agents" ]; then
+    if ip -o link show 2>/dev/null | grep -qE '[[:space:]]tun[0-9]+:'; then return; fi
+    vpn_status=none; return
+  fi
+  [ "$(printf '%s\n' "$agents" | wc -l | tr -d ' ')" = 1 ] || return
+  uid=$(pm list packages -U --user 0 "$pkg" 2>/dev/null | awk -v p="package:$pkg" '$1==p {sub(/^uid:/,"",$2);print $2;exit}')
+  case "$uid" in ''|*[!0-9]*) return;; esac
+  owner=$(printf '%s\n' "$agents" | sed -n 's/.*OwnerUid: \([0-9][0-9]*\).*/\1/p')
+  case "$owner" in ''|*[!0-9]*) return;; esac
+  if [ "$owner" != "$uid" ]; then vpn_status=other; return; fi
+  iface=$(printf '%s\n' "$agents" | sed -n 's/.*InterfaceName: \([a-zA-Z0-9_.-][a-zA-Z0-9_.-]*\).*/\1/p')
+  [ -n "$iface" ] && ip link show "$iface" >/dev/null 2>&1 || return
+  vpn_id=$(printf '%s\n' "$agents" | sed -n 's/.*network[{(]\([0-9][0-9]*\)[})].*/\1/p')
+  [ -n "$vpn_id" ] || return
+  vpn_status=selected
+}
+send_action() {
+  result=$(am start --user 0 -n "$component" -a "$1" 2>&1)
+  rc=$?
+  [ "$rc" = 0 ] || { log "代理指令失败: $result"; return 1; }
+  if echo "$result" | grep -qiE 'error|exception|permission denial'; then log "代理指令失败: $result"; return 1; fi
+}
 start_proxy() {
-  log "尝试通过 Root 启动代理"
-  am start -n "$CMFA" -a "$START" >/dev/null 2>&1
-  ours=1; echo 1 > "$OURS"
-  log "代理已启动（Root）"
-}
-
-stop_proxy() {
-  log "后台空闲已确认，自动关闭代理"
-  am start -n "$CMFA" -a "$STOP" >/dev/null 2>&1
-  ours=0; echo 0 > "$OURS"
-  log "代理已关闭"
-}
-
-read_conf() {
-  enabled=1; targets="com.google.android.apps.bard com.openai.chatgpt"; grace=60; idle=20; onlyours=1
-  if [ -f "$CONF" ]; then
-    v=$(grep '^enabled=' "$CONF" 2>/dev/null | cut -d= -f2); [ -n "$v" ] && enabled="$v"
-    v=$(grep '^targets=' "$CONF" 2>/dev/null | cut -d= -f2); [ -n "$v" ] && targets="$v"
-    v=$(grep '^grace=' "$CONF" 2>/dev/null | cut -d= -f2); [ -n "$v" ] && grace="$v"
-    v=$(grep '^idle=' "$CONF" 2>/dev/null | cut -d= -f2); [ -n "$v" ] && idle="$v"
-    v=$(grep '^onlyours=' "$CONF" 2>/dev/null | cut -d= -f2); [ -n "$v" ] && onlyours="$v"
+  retry_at=$((now+30))
+  if ! pm path --user 0 "$pkg" >/dev/null 2>&1; then log "未安装代理客户端: $pkg"; return; fi
+  if send_action "$start_action"; then
+    pending_until=$((now+25))
+    log "已发送 $backend 连接指令，等待 VPN 确认"
   fi
 }
-
+stop_proxy() {
+  stop_retry_at=$((now+30))
+  refresh_vpn
+  [ "$vpn_status" = selected ] || return
+  if [ "$onlyours" = 1 ] && { [ "$ours" != 1 ] || [ "$owned_id" != "$vpn_id" ]; }; then return; fi
+  if send_action "$stop_action"; then log "已发送 $backend 断开指令，等待 VPN 确认"; fi
+}
 detect() {
   out=$(dumpsys activity activities 2>/dev/null)
   focused=$(echo "$out" | grep "topDisplayFocusedRootTask=")
   fg=""
   for tg in $targets; do
-    if echo "$out" | grep -qE "ResumedActivity: ActivityRecord\{[^ ]+ u[0-9]+ $tg/"; then
-      fg="$fg $tg"
-    elif echo "$focused" | grep -qE "I=$tg/|A=[0-9]+:$tg}"; then
-      fg="$fg $tg"
-    fi
+    [ "$tg" = "$pkg" ] && continue
+    if echo "$out" | grep -F "ResumedActivity: ActivityRecord{" | grep -Fq " $tg/"; then fg="$fg $tg"
+    elif echo "$focused" | grep -Fq "I=$tg/"; then fg="$fg $tg"; fi
   done
   fg=$(echo $fg)
 }
-
 sample_traffic() {
-  now=$1
-  bytes=$(grep 'tun0:' /proc/net/dev 2>/dev/null | awk '{print $2 + $10}')
-  [ -n "$bytes" ] || bytes=0
-  if [ "$lastbytes" -ge 0 ] && [ "$now" -gt "$lasttime" ]; then
-    dt=$((now - lasttime))
-    delta=$((bytes - lastbytes))
-    [ "$delta" -lt 0 ] && delta=0
-    rate=$((delta / 1024 / dt))
-  else
-    rate=0
-  fi
-  lastbytes=$bytes
-  lasttime=$now
+  bytes=$(awk -v i="$iface:" '$1==i {printf "%.0f\n",$2+$10}' /proc/net/dev 2>/dev/null)
+  case "$bytes" in ''|*[!0-9]*) lastbytes=-1; return 1;; esac
+  valid=0
+  if [ "$lastiface" = "$iface" ] && [ "$lastbytes" -ge 0 ] && [ "$now" -gt "$lasttime" ] && [ "$bytes" -ge "$lastbytes" ]; then
+    rate=$(((bytes-lastbytes)/1024/(now-lasttime))); valid=1
+  else rate=0; fi
+  lastbytes=$bytes; lasttime=$now; lastiface=$iface
+  [ "$valid" = 1 ]
 }
-
 write_state() {
-  p=0; vpn_up && p=1
-  rem=0
-  [ "$ingrace" = "1" ] && rem=$((deadline - $(date +%s)))
+  p=0; [ "$vpn_status" = selected ] && p=1
+  rem=0; [ "$ingrace" = 1 ] && rem=$((deadline-now))
   [ "$rem" -lt 0 ] && rem=0
   {
-    echo "fg=$fg"
-    echo "proxy=$p"
-    echo "ingrace=$ingrace"
-    echo "rate=$rate"
-    echo "remain=$rem"
-  } > "$STATE" 2>/dev/null
+    echo "fg=$fg"; echo "proxy=$p"; echo "backend=$backend"; echo "vpn_status=$vpn_status"
+    echo "ingrace=$ingrace"; echo "rate=$rate"; echo "remain=$rem"
+  } > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
 }
-
-log "Root 守护已启动（前台轮询 2s）"
+log "Root 守护已启动（双后端）"
 n=0
 while true; do
-  n=$((n + 1))
-  if [ $((n % 3)) -eq 0 ]; then
-    am start-foreground-service -n "$WD" >/dev/null 2>&1
-  fi
+  n=$((n+1))
+  if [ $((n%3)) = 0 ]; then am start-foreground-service -n "$WD" >/dev/null 2>&1; fi
   read_conf
   now=$(date +%s)
-  if [ "$enabled" != "1" ]; then
-    fg=""; prev=""; write_state; sleep 2; continue
+  if [ "$backend" != "$previous_backend" ]; then
+    ours=0; owned_id=""; pending_until=0; retry_at=0; stop_retry_at=0
+    ever=0; ingrace=0; lastbytes=-1; prev=""; rate=0
+    previous_backend=$backend
+    log "代理后端: $backend"
+  fi
+  refresh_vpn
+  if [ "$vpn_status" = selected ]; then
+    if [ "$pending_until" -gt 0 ] && [ "$now" -le "$pending_until" ]; then
+      ours=1; owned_id=$vpn_id; pending_until=0; log "VPN 已确认连接 ($backend)"
+    elif [ "$owned_id" != "$vpn_id" ]; then ours=0; owned_id=""; fi
+  elif [ "$vpn_status" = none ] || [ "$vpn_status" = other ]; then
+    ours=0; owned_id=""
+  fi
+  if [ "$pending_until" -gt 0 ] && [ "$now" -gt "$pending_until" ]; then
+    pending_until=0; log "VPN 连接未确认，检查授权、登录及初始化"
+  fi
+  if [ "$enabled" != 1 ]; then
+    fg=""; prev=""; ever=0; ingrace=0; pending_until=0; rate=0
+    write_state; sleep 2; continue
   fi
   detect
   if [ "$fg" != "$prev" ]; then
-    for p in $fg; do
-      case " $prev " in *" $p "*) ;; *) log "$(label "$p") 进入前台" ;; esac
-    done
-    for p in $prev; do
-      case " $fg " in *" $p "*) ;; *) log "$(label "$p") 退到后台" ;; esac
-    done
-    prev="$fg"
+    for p in $fg; do case " $prev " in *" $p "*) ;; *) log "$p 进入前台";; esac; done
+    for p in $prev; do case " $fg " in *" $p "*) ;; *) log "$p 退到后台";; esac; done
+    prev=$fg
   fi
   if [ -n "$fg" ]; then
     ever=1; ingrace=0
-    vpn_up || start_proxy
+    if [ "$vpn_status" = none ] && [ "$now" -ge "$retry_at" ] && [ "$pending_until" = 0 ]; then start_proxy; fi
   else
-    if [ "$ever" = "1" ] && [ "$ingrace" = "0" ]; then
-      ingrace=1; deadline=$((now + grace)); lastbytes=-1; rate=0
-      log "全部监控应用已退到后台，开始 ${grace}s 宽限期"
+    if [ "$ever" = 1 ] && [ "$ingrace" = 0 ]; then
+      ingrace=1; deadline=$((now+grace)); lastbytes=-1; rate=0
+      log "全部监控应用已退到后台，开始宽限期 $grace 秒"
     fi
-    if [ "$ingrace" = "1" ]; then
-      sample_traffic "$now"
-      [ "$rate" -gt "$idle" ] && deadline=$((now + 30))
-      if [ "$now" -ge "$deadline" ]; then
-        ingrace=0; ever=0
-        if [ "$ours" = "1" ] || [ "$onlyours" != "1" ]; then
-          stop_proxy
-        else
-          log "代理非模块启动，保持运行"
-        fi
-      fi
+    if [ "$ingrace" = 1 ]; then
+      case "$vpn_status" in
+        selected)
+          if sample_traffic; then
+            if [ "$rate" -gt "$idle" ] && [ "$deadline" -lt $((now+30)) ]; then deadline=$((now+30)); fi
+            if [ "$now" -ge "$deadline" ] && [ "$now" -ge "$stop_retry_at" ]; then
+              if [ "$ours" = 1 ] || [ "$onlyours" = 0 ]; then stop_proxy
+              else log "代理非本次守护启动，保持运行"; ever=0; ingrace=0; fi
+            fi
+          fi ;;
+        none|other)
+          if [ "$pending_until" = 0 ]; then ever=0; ingrace=0; rate=0; fi ;;
+        unknown) lastbytes=-1 ;;
+      esac
     fi
   fi
   write_state
