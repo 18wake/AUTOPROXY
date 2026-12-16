@@ -1,7 +1,5 @@
 #!/system/bin/sh
-# AutoProxyLSP root control daemon: foreground polling + proxy start/grace/idle/stop.
-# Runs as a native root process (immune to HyperOS app freezing/killing).
-
+# AutoProxyLSP: foreground detection and selected VPN backend control.
 PIDFILE=/data/local/tmp/autoproxy_lsp.pid
 if [ -f "$PIDFILE" ]; then
   oldpid=$(cat "$PIDFILE" 2>/dev/null)
@@ -16,23 +14,12 @@ fi
 
 CONF=/data/data/com.autoproxy.lsp/files/autoproxy.conf
 STATE=/data/local/tmp/autoproxy_lsp.state
-OURS=/data/local/tmp/autoproxy_ours
 LOG=/data/data/com.autoproxy.lsp/files/run.log
 WD=com.autoproxy.lsp/com.autoproxy.lsp.WatchdogService
-CMFA=com.github.metacubex.clash.meta/com.github.kr328.clash.ExternalControlActivity
-START=com.github.metacubex.clash.meta.action.START_CLASH
-STOP=com.github.metacubex.clash.meta.action.STOP_CLASH
-
-ever=0
-ingrace=0
-deadline=0
-lastbytes=-1
-lasttime=0
-rate=0
-ours=$(cat "$OURS" 2>/dev/null)
-[ -n "$ours" ] || ours=0
-fg=""
-prev=""
+# Ownership is deliberately session-local: never trust an old persisted marker.
+ever=0; ingrace=0; deadline=0; lastbytes=-1; lasttime=0; rate=0
+ours=0; pending_until=0; next_attempt=0; fg=""; prev=""; previous_backend=""
+vpn_iface=""; vpn_present=0; vpn_known=0
 
 log() { echo "$(date '+%m-%d %H:%M:%S') [I] $1" >> "$LOG" 2>/dev/null; }
 
@@ -44,31 +31,79 @@ label() {
   esac
 }
 
-vpn_up() { ip addr show tun0 >/dev/null 2>&1; }
-
-start_proxy() {
-  log "尝试通过 Root 启动代理"
-  am start -n "$CMFA" -a "$START" >/dev/null 2>&1
-  ours=1; echo 1 > "$OURS"
-  log "代理已启动（Root）"
-}
-
-stop_proxy() {
-  log "后台空闲已确认，自动关闭代理"
-  am start -n "$CMFA" -a "$STOP" >/dev/null 2>&1
-  ours=0; echo 0 > "$OURS"
-  log "代理已关闭"
-}
-
 read_conf() {
-  enabled=1; targets="com.google.android.apps.bard com.openai.chatgpt"; grace=60; idle=20; onlyours=1
+  enabled=1; targets="com.google.android.apps.bard com.openai.chatgpt"; grace=60; idle=20; onlyours=1; backend=cmfa
   if [ -f "$CONF" ]; then
     v=$(grep '^enabled=' "$CONF" 2>/dev/null | cut -d= -f2); [ -n "$v" ] && enabled="$v"
-    v=$(grep '^targets=' "$CONF" 2>/dev/null | cut -d= -f2); [ -n "$v" ] && targets="$v"
+    if grep -q '^targets=' "$CONF"; then targets=$(grep '^targets=' "$CONF" | cut -d= -f2); fi
     v=$(grep '^grace=' "$CONF" 2>/dev/null | cut -d= -f2); [ -n "$v" ] && grace="$v"
     v=$(grep '^idle=' "$CONF" 2>/dev/null | cut -d= -f2); [ -n "$v" ] && idle="$v"
     v=$(grep '^onlyours=' "$CONF" 2>/dev/null | cut -d= -f2); [ -n "$v" ] && onlyours="$v"
+    v=$(grep '^backend=' "$CONF" 2>/dev/null | cut -d= -f2); [ "$v" = web3 ] && backend=web3
   fi
+  case "$backend" in
+    web3)
+      pkg=com.web3jsq.web3jsq
+      component=$pkg/com.web3jsq.web3jsq.QuickActionActivity
+      start_action=com.web3jsq.quick.CONNECT
+      receiver=$pkg/com.web3jsq.web3jsq.VpnDisconnectReceiver ;;
+    *)
+      pkg=com.github.metacubex.clash.meta
+      component=$pkg/com.github.kr328.clash.ExternalControlActivity
+      start_action=com.github.metacubex.clash.meta.action.START_CLASH
+      stop_action=com.github.metacubex.clash.meta.action.STOP_CLASH ;;
+  esac
+}
+
+# Only accept a VPN network explicitly associated with the selected package's UID.
+# Android/OEM dump formats vary: ambiguous VPNs are never stopped or replaced.
+probe_vpn() {
+  vpn_iface=""; vpn_present=0; vpn_known=0
+  uid=$(cmd package list packages -U --user current "$pkg" 2>/dev/null | awk -v p="package:$pkg" '$1==p {sub(/^uid:/,"",$2); print $2; exit}')
+  out=$(dumpsys connectivity 2>/dev/null) || return
+  [ -n "$out" ] || return
+  vpn_known=1
+  agents=$(printf '%s\n' "$out" | grep 'NetworkAgentInfo' | grep -E 'Transports: VPN([ |,]|$)' )
+  [ -n "$agents" ] && vpn_present=1
+  if ip link show 2>/dev/null | grep -qE '^[0-9]+: (tun|ppp)[0-9]+[:@]'; then vpn_present=1; fi
+  case "$uid" in ''|*[!0-9]*) return ;; esac
+  vpn_iface=$(printf '%s\n' "$agents" | awk -v u="$uid" '
+    $0 ~ ("OwnerUid: " u "([^0-9]|$)") && /InterfaceName: / {
+      sub(/^.*InterfaceName: /,""); sub(/[^a-zA-Z0-9_.-].*$/,""); print; exit
+    }')
+  if [ -n "$vpn_iface" ]; then
+    ip link show dev "$vpn_iface" >/dev/null 2>&1 || vpn_iface=""
+  fi
+}
+
+start_proxy() {
+  [ "$now" -ge "$next_attempt" ] || return
+  next_attempt=$((now + 20))
+  [ "$vpn_known" = 1 ] && [ "$vpn_present" = 0 ] || return
+  [ -n "$uid" ] || { log "所选代理未安装或无法识别 UID: $pkg"; return; }
+  log "请求启动 $backend 代理"
+  result=$(am start --user current -n "$component" -a "$start_action" 2>&1)
+  if [ $? -eq 0 ] && ! printf '%s\n' "$result" | grep -qiE 'error|exception|denial|not allowed'; then
+    pending_until=$((now + 30))
+  else
+    log "启动请求失败: $result"
+  fi
+}
+
+stop_proxy() {
+  [ -n "$vpn_iface" ] || return 1
+  log "后台空闲已确认，请求关闭 $backend 代理"
+  if [ "$backend" = web3 ]; then
+    result=$(am broadcast --user current -n "$receiver" 2>&1)
+  else
+    result=$(am start --user current -n "$component" -a "$stop_action" 2>&1)
+  fi
+  if [ $? -eq 0 ] && ! printf '%s\n' "$result" | grep -qiE 'error|exception|denial|not allowed'; then
+    log "停止指令已发送，等待 VPN 状态确认"
+    return 0
+  fi
+  log "停止请求失败: $result"
+  return 1
 }
 
 detect() {
@@ -76,6 +111,7 @@ detect() {
   focused=$(echo "$out" | grep "topDisplayFocusedRootTask=")
   fg=""
   for tg in $targets; do
+    case "$tg" in *[!a-zA-Z0-9_.]*) continue ;; esac
     if echo "$out" | grep -qE "ResumedActivity: ActivityRecord\{[^ ]+ u[0-9]+ $tg/"; then
       fg="$fg $tg"
     elif echo "$focused" | grep -qE "I=$tg/|A=[0-9]+:$tg}"; then
@@ -86,27 +122,25 @@ detect() {
 }
 
 sample_traffic() {
-  now=$1
-  bytes=$(grep 'tun0:' /proc/net/dev 2>/dev/null | awk '{print $2 + $10}')
-  [ -n "$bytes" ] || bytes=0
+  [ -n "$vpn_iface" ] || { lastbytes=-1; rate=0; return; }
+  bytes=$(awk -v i="$vpn_iface:" '$1==i {print $2+$10}' /proc/net/dev 2>/dev/null)
+  case "$bytes" in ''|*[!0-9]*) lastbytes=-1; rate=0; deadline=$((now + 30)); return ;; esac
   if [ "$lastbytes" -ge 0 ] && [ "$now" -gt "$lasttime" ]; then
-    dt=$((now - lasttime))
-    delta=$((bytes - lastbytes))
+    dt=$((now - lasttime)); delta=$((bytes - lastbytes))
     [ "$delta" -lt 0 ] && delta=0
     rate=$((delta / 1024 / dt))
   else
     rate=0
   fi
-  lastbytes=$bytes
-  lasttime=$now
+  lastbytes=$bytes; lasttime=$now
 }
 
 write_state() {
-  p=0; vpn_up && p=1
-  rem=0
-  [ "$ingrace" = "1" ] && rem=$((deadline - $(date +%s)))
+  p=0; [ -n "$vpn_iface" ] && p=1
+  rem=0; [ "$ingrace" = 1 ] && rem=$((deadline - now))
   [ "$rem" -lt 0 ] && rem=0
   {
+    echo "backend=$backend"
     echo "fg=$fg"
     echo "proxy=$p"
     echo "ingrace=$ingrace"
@@ -116,16 +150,31 @@ write_state() {
 }
 
 log "Root 守护已启动（前台轮询 2s）"
-n=0
+n=0; stop_pending=0
 while true; do
   n=$((n + 1))
-  if [ $((n % 3)) -eq 0 ]; then
-    am start-foreground-service -n "$WD" >/dev/null 2>&1
-  fi
+  if [ $((n % 3)) -eq 0 ]; then am start-foreground-service -n "$WD" >/dev/null 2>&1; fi
   read_conf
   now=$(date +%s)
-  if [ "$enabled" != "1" ]; then
-    fg=""; prev=""; write_state; sleep 2; continue
+  if [ "$backend" != "$previous_backend" ]; then
+    ours=0; pending_until=0; next_attempt=0; ever=0; ingrace=0; prev=""; stop_pending=0
+    previous_backend=$backend
+    log "当前代理后端: $backend"
+  fi
+  probe_vpn
+  if [ -n "$vpn_iface" ]; then
+    if [ "$pending_until" -gt 0 ] && [ "$now" -le "$pending_until" ]; then
+      ours=1; pending_until=0
+      log "已确认所选代理 VPN 建立"
+    fi
+  elif [ "$vpn_known" = 1 ] && [ "$vpn_present" = 0 ]; then
+    if [ "$stop_pending" = 1 ]; then log "已确认 VPN 断开"; fi
+    ours=0; stop_pending=0
+  fi
+  [ "$now" -gt "$pending_until" ] && pending_until=0
+  if [ "$enabled" != 1 ]; then
+    fg=""; prev=""; ever=0; ingrace=0; pending_until=0; ours=0; stop_pending=0
+    write_state; sleep 2; continue
   fi
   detect
   if [ "$fg" != "$prev" ]; then
@@ -138,22 +187,25 @@ while true; do
     prev="$fg"
   fi
   if [ -n "$fg" ]; then
-    ever=1; ingrace=0
-    vpn_up || start_proxy
+    ever=1; ingrace=0; stop_pending=0
+    if [ -z "$vpn_iface" ] && [ "$pending_until" = 0 ]; then start_proxy; fi
   else
-    if [ "$ever" = "1" ] && [ "$ingrace" = "0" ]; then
+    if [ "$ever" = 1 ] && [ "$ingrace" = 0 ]; then
       ingrace=1; deadline=$((now + grace)); lastbytes=-1; rate=0
-      log "全部监控应用已退到后台，开始 ${grace}s 宽限期"
+      log "全部监控应用已退到后台，开始宽限期"
     fi
-    if [ "$ingrace" = "1" ]; then
-      sample_traffic "$now"
-      [ "$rate" -gt "$idle" ] && deadline=$((now + 30))
+    if [ "$ingrace" = 1 ]; then
+      sample_traffic
+      if [ "$rate" -gt "$idle" ] && [ "$deadline" -lt $((now + 30)) ]; then deadline=$((now + 30)); fi
       if [ "$now" -ge "$deadline" ]; then
-        ingrace=0; ever=0
-        if [ "$ours" = "1" ] || [ "$onlyours" != "1" ]; then
-          stop_proxy
+        if [ -z "$vpn_iface" ]; then
+          if [ "$vpn_present" = 0 ] && [ "$vpn_known" = 1 ]; then ever=0; ingrace=0; else deadline=$((now + 30)); fi
+        elif [ "$ours" = 1 ] || [ "$onlyours" != 1 ]; then
+          stop_proxy && stop_pending=1
+          deadline=$((now + 30))
         else
-          log "代理非模块启动，保持运行"
+          log "未确认代理由本守护启动，保持运行"
+          ever=0; ingrace=0
         fi
       fi
     fi

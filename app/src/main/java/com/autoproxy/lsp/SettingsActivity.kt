@@ -100,7 +100,7 @@ private fun loadApps(context: Context): List<AppEntry> {
     val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
     return pm.queryIntentActivities(intent, 0)
         .map { AppEntry(it.activityInfo.packageName, it.loadLabel(pm).toString()) }
-        .filter { it.pkg != Consts.MODULE_PKG && it.pkg != Consts.CMFA_PKG }
+        .filter { it.pkg != Consts.MODULE_PKG && it.pkg != Consts.CMFA_PKG && it.pkg != Consts.WEB3_PKG }
         .distinctBy { it.pkg }
         .sortedBy { it.label.lowercase() }
 }
@@ -111,6 +111,8 @@ private fun SettingsScreen() {
     val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences(Consts.PREFS_NAME, Context.MODE_PRIVATE) }
 
+    var backend by remember { mutableStateOf(CmfaControl.backend(context)) }
+    val backendLabel = if (backend == Consts.BACKEND_WEB3) "Web3 加速器" else "CMFA"
     var enabled by remember { mutableStateOf(prefs.getBoolean(Consts.KEY_ENABLED, true)) }
     var onlyOurs by remember { mutableStateOf(prefs.getBoolean(Consts.KEY_ONLY_OURS, true)) }
     var targets by remember {
@@ -131,6 +133,7 @@ private fun SettingsScreen() {
 
     fun persist() {
         prefs.edit()
+            .putString(Consts.KEY_BACKEND, backend)
             .putBoolean(Consts.KEY_ENABLED, enabled)
             .putBoolean(Consts.KEY_ONLY_OURS, onlyOurs)
             .putStringSet(Consts.KEY_TARGETS, targets)
@@ -191,9 +194,9 @@ private fun SettingsScreen() {
         if (busy) return
         busy = true
         scope.launch {
-            val ok = withContext(Dispatchers.IO) { CmfaControl.grantVpnPermission() }
+            val ok = withContext(Dispatchers.IO) { CmfaControl.grantVpnPermission(context) }
             busy = false
-            toast(if (ok) "已授予 CMFA VPN 权限" else "授权失败，请确认 Root 权限")
+            toast(if (ok) "已向 $backendLabel 提交 VPN 授权" else "授权失败，请确认 Root 权限")
         }
     }
 
@@ -202,7 +205,7 @@ private fun SettingsScreen() {
         busy = true
         scope.launch {
             val ok = if (CmfaControl.startDirect(context)) true
-            else withContext(Dispatchers.IO) { CmfaControl.startViaRoot() }
+            else withContext(Dispatchers.IO) { CmfaControl.startViaRoot(context) }
             busy = false
             toast(if (ok) "已发送启动代理指令" else "启动失败")
             refreshOnce()
@@ -213,7 +216,7 @@ private fun SettingsScreen() {
         if (busy) return
         busy = true
         scope.launch {
-            val ok = withContext(Dispatchers.IO) { CmfaControl.stopViaRoot() }
+            val ok = withContext(Dispatchers.IO) { CmfaControl.stopViaRoot(context) }
             busy = false
             toast(if (ok) "已发送停止代理指令" else "停止失败")
             refreshOnce()
@@ -250,6 +253,18 @@ private fun SettingsScreen() {
                     SwitchRow("启用自动代理", "关闭后守护进程不再自动启停代理", enabled) {
                         enabled = it
                         persist()
+                    }
+                }
+            }
+            item {
+                Section("代理后端") {
+                    SwitchRow("使用 Web3 加速器", "关闭时使用 CMFA；切换前请停止守护并手动断开原代理", backend == Consts.BACKEND_WEB3) {
+                        if (daemonRunning || vpnRunning || busy) {
+                            toast("请先停止守护并断开当前 VPN")
+                        } else {
+                            backend = if (it) Consts.BACKEND_WEB3 else Consts.BACKEND_CMFA
+                            persist()
+                        }
                     }
                 }
             }
@@ -370,7 +385,7 @@ private fun SettingsScreen() {
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Button(onClick = { grantVpn() }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                            Text("授予 CMFA VPN 权限")
+                            Text("授予 $backendLabel VPN 权限")
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Button(onClick = { testStart() }, enabled = !busy, modifier = Modifier.weight(1f)) {
@@ -478,7 +493,7 @@ private fun StatusCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            StatusRow("代理（VPN）", if (vpnRunning) "运行中" else "未运行", if (vpnRunning) green else variant)
+            StatusRow("系统 VPN", if (vpnRunning) "运行中" else "未运行", if (vpnRunning) green else variant)
             StatusRow("守护进程", if (daemonRunning) "运行中" else "未运行", if (daemonRunning) green else variant)
             StatusRow("开机自启", if (bootInstalled) "已安装" else "未安装", if (bootInstalled) green else variant)
             val fg = state["fg"]?.trim().orEmpty()
