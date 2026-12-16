@@ -123,7 +123,7 @@ detect() {
 
 sample_traffic() {
   [ -n "$vpn_iface" ] || { lastbytes=-1; rate=0; return; }
-  bytes=$(awk -v i="$vpn_iface:" '$1==i {print $2+$10}' /proc/net/dev 2>/dev/null)
+  bytes=$(awk -v i="$vpn_iface:" '$1==i {printf "%.0f\n", $2+$10}' /proc/net/dev 2>/dev/null)
   case "$bytes" in ''|*[!0-9]*) lastbytes=-1; rate=0; deadline=$((now + 30)); return ;; esac
   if [ "$lastbytes" -ge 0 ] && [ "$now" -gt "$lasttime" ]; then
     dt=$((now - lasttime)); delta=$((bytes - lastbytes))
@@ -167,8 +167,11 @@ while true; do
       ours=1; pending_until=0
       log "已确认所选代理 VPN 建立"
     fi
-  elif [ "$vpn_known" = 1 ] && [ "$vpn_present" = 0 ]; then
-    if [ "$stop_pending" = 1 ]; then log "已确认 VPN 断开"; fi
+  else
+    # Lost attribution, so do not retain ownership across ambiguous VPN state.
+    if [ "$vpn_known" = 1 ] && [ "$vpn_present" = 0 ] && [ "$stop_pending" = 1 ]; then
+      log "已确认 VPN 断开"
+    fi
     ours=0; stop_pending=0
   fi
   [ "$now" -gt "$pending_until" ] && pending_until=0
