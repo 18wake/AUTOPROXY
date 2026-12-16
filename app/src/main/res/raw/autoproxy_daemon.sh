@@ -16,7 +16,7 @@ LOG=/data/data/com.autoproxy.lsp/files/run.log
 WD=com.autoproxy.lsp/com.autoproxy.lsp.WatchdogService
 previous_backend=""
 ever=0; ingrace=0; deadline=0; lastbytes=-1; lasttime=0; lastiface=""; rate=0
-ours=0; owned_id=""; pending_until=0; retry_at=0; stop_retry_at=0
+ours=0; owned_id=""; pending_until=0; retry_at=0; stop_retry_at=0; idle_since=0
 fg=""; prev=""
 log() { echo "$(date '+%m-%d %H:%M:%S') [I] $1" >> "$LOG" 2>/dev/null; }
 read_conf() {
@@ -49,7 +49,8 @@ refresh_vpn() {
   echo "$dump" | grep -q 'Current Networks:' || return
   agents=$(printf '%s\n' "$dump" | grep 'NetworkAgentInfo{' | grep -E 'Transports: ([A-Z_]+\|)*VPN([|[:space:]]|$)')
   if [ -z "$agents" ]; then
-    if ip -o link show 2>/dev/null | grep -qE '[[:space:]]tun[0-9]+:'; then return; fi
+    links=$(ip -o link show 2>/dev/null) || return
+    if echo "$links" | grep -qE '[[:space:]]tun[0-9]+:'; then return; fi
     vpn_status=none; return
   fi
   [ "$(printf '%s\n' "$agents" | wc -l | tr -d ' ')" = 1 ] || return
@@ -86,15 +87,18 @@ stop_proxy() {
   if send_action "$stop_action"; then log "已发送 $backend 断开指令，等待 VPN 确认"; fi
 }
 detect() {
-  out=$(dumpsys activity activities 2>/dev/null)
+  out=$(dumpsys activity activities 2>/dev/null) || return 1
+  [ -n "$out" ] || return 1
   focused=$(echo "$out" | grep "topDisplayFocusedRootTask=")
   fg=""
   for tg in $targets; do
     [ "$tg" = "$pkg" ] && continue
     if echo "$out" | grep -F "ResumedActivity: ActivityRecord{" | grep -Fq " $tg/"; then fg="$fg $tg"
-    elif echo "$focused" | grep -Fq "I=$tg/"; then fg="$fg $tg"; fi
+    elif echo "$focused" | grep -Fq "I=$tg/"; then fg="$fg $tg"
+    elif echo "$focused" | grep -Fq ":$tg}"; then fg="$fg $tg"; fi
   done
   fg=$(echo $fg)
+  return 0
 }
 sample_traffic() {
   bytes=$(awk -v i="$iface:" '$1==i {printf "%.0f\n",$2+$10}' /proc/net/dev 2>/dev/null)
@@ -143,33 +147,37 @@ while true; do
     fg=""; prev=""; ever=0; ingrace=0; pending_until=0; rate=0
     write_state; sleep 2; continue
   fi
-  detect
+  if ! detect; then idle_since=0; lastbytes=-1; write_state; sleep 2; continue; fi
   if [ "$fg" != "$prev" ]; then
     for p in $fg; do case " $prev " in *" $p "*) ;; *) log "$p 进入前台";; esac; done
     for p in $prev; do case " $fg " in *" $p "*) ;; *) log "$p 退到后台";; esac; done
     prev=$fg
   fi
   if [ -n "$fg" ]; then
-    ever=1; ingrace=0
+    ever=1; ingrace=0; idle_since=0
     if [ "$vpn_status" = none ] && [ "$now" -ge "$retry_at" ] && [ "$pending_until" = 0 ]; then start_proxy; fi
   else
     if [ "$ever" = 1 ] && [ "$ingrace" = 0 ]; then
-      ingrace=1; deadline=$((now+grace)); lastbytes=-1; rate=0
+      ingrace=1; deadline=$((now+grace)); lastbytes=-1; rate=0; idle_since=0
       log "全部监控应用已退到后台，开始宽限期 $grace 秒"
     fi
     if [ "$ingrace" = 1 ]; then
       case "$vpn_status" in
         selected)
           if sample_traffic; then
-            if [ "$rate" -gt "$idle" ] && [ "$deadline" -lt $((now+30)) ]; then deadline=$((now+30)); fi
-            if [ "$now" -ge "$deadline" ] && [ "$now" -ge "$stop_retry_at" ]; then
+            if [ "$rate" -gt "$idle" ]; then
+              idle_since=0
+              [ "$deadline" -lt $((now+30)) ] && deadline=$((now+30))
+            elif [ "$idle_since" = 0 ]; then idle_since=$now; fi
+            if [ "$idle_since" -gt 0 ] && [ $((now-idle_since)) -ge 30 ] &&
+                [ "$now" -ge "$deadline" ] && [ "$now" -ge "$stop_retry_at" ]; then
               if [ "$ours" = 1 ] || [ "$onlyours" = 0 ]; then stop_proxy
               else log "代理非本次守护启动，保持运行"; ever=0; ingrace=0; fi
             fi
-          fi ;;
+          else idle_since=0; fi ;;
         none|other)
           if [ "$pending_until" = 0 ]; then ever=0; ingrace=0; rate=0; fi ;;
-        unknown) lastbytes=-1 ;;
+        unknown) lastbytes=-1; idle_since=0 ;;
       esac
     fi
   fi
