@@ -9,6 +9,14 @@ object Consts {
     const val CMFA_ACTION_START = "com.github.metacubex.clash.meta.action.START_CLASH"
     const val CMFA_ACTION_STOP = "com.github.metacubex.clash.meta.action.STOP_CLASH"
 
+    const val WEB3_PKG = "com.web3jsq.web3jsq"
+    const val WEB3_ACTIVITY = "com.web3jsq.web3jsq.QuickActionActivity"
+    const val WEB3_START = "com.web3jsq.quick.CONNECT"
+    const val WEB3_STOP = "com.web3jsq.quick.DISCONNECT"
+    const val KEY_BACKEND = "backend"
+    const val BACKEND_CMFA = "cmfa"
+    const val BACKEND_WEB3 = "web3"
+
     const val PREFS_NAME = "config"
     const val KEY_ENABLED = "enabled"
     const val KEY_TARGETS = "targets"

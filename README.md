@@ -8,6 +8,29 @@
 
 ---
 
+## 实验性支持：web3 加速器 0.1.3 (102)
+
+该分支新增 web3 加速器后端，CMFA 仍为默认值。未进行 Android 构建和真机验证，不应作为稳定版发布。
+
+- APK 静态检查：`com.web3jsq.web3jsq`，Flutter + ClashService，minSdk 29 / targetSdk 36。
+- 快捷磁贴自身调用 `QuickActionActivity`，动作 `com.web3jsq.quick.CONNECT` 与 `com.web3jsq.quick.DISCONNECT`。该 Activity 未导出，Root 调用需在实际 ROM 上验证。
+- 连接动作在 Flutter 通道未初始化时会排队并打开 MainActivity；因此冷启动可能短暂打开客户端，不能承诺完全无感。
+- 先安装、登录、选好节点并通过系统 VPN 授权手动连接一次，然后手动断开；在无感代理中关闭总开关，选择 web3 后端，重新安装/启动守护，测试启动和停止，再启用自动代理。
+- 守护通过 ConnectivityService dump 中的网络代理、OwnerUid、接口及网络 ID 确认归属；识别不到时不自动控制，不会刻意替换其他 VPN。该 dump 并非稳定 API，需针对 HyperOS 实测。自动控制目前针对 Android 主用户（user 0）。
+- 25 秒连接确认窗口、30 秒重试间隔；仅关闭本模块启动的代理时，守护重启后不认领已存在的连接。流量采样按选中 VPN 的实际接口，至少连续空闲 30 秒且宽限期结束才尝试停止。
+- 用户主动点击测试启动/停止时会直接发出所选客户端的快捷指令，不等于 VPN 已连接/断开；测试前先关闭其他 VPN。
+
+### 真机验证（Root 终端）
+
+```sh
+su -c 'am start --user 0 -n com.web3jsq.web3jsq/com.web3jsq.web3jsq.QuickActionActivity -a com.web3jsq.quick.CONNECT'
+su -c 'dumpsys connectivity | grep NetworkAgentInfo'
+su -c 'cat /data/local/tmp/autoproxy_lsp.state'
+su -c 'am start --user 0 -n com.web3jsq.web3jsq/com.web3jsq.web3jsq.QuickActionActivity -a com.web3jsq.quick.DISCONNECT'
+```
+
+验收项：热启动、冷启动、未授权/未登录、前台自动启停、退出宽限期、持续后台流量、手动 VPN 不被关闭、其他 VPN 不被抢占、切换后端、重启守护及 CMFA 回归。若状态为 unknown，请提供脱敏后的 connectivity 网络代理行以及守护日志，不要提交账户或订阅数据。
+
 ## 特性
 
 - **100% Root 原生守护进程**：以 `setsid` 独立 root 进程运行（PPID=1），2 秒轮询前台应用，免疫 HyperOS 应用冻结/查杀。

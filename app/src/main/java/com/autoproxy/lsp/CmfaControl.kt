@@ -45,8 +45,25 @@ object CmfaControl {
     fun startWatchdog(): Boolean =
         shell("am start-foreground-service -n ${Consts.MODULE_PKG}/${Consts.WATCHDOG_CLASS}")
 
-    fun grantVpnPermission(): Boolean =
-        shell("appops set ${Consts.CMFA_PKG} ACTIVATE_VPN allow")
+    private fun proxyPackage(backend: String): String =
+        if (backend == Consts.BACKEND_WEB3) Consts.WEB3_PKG else Consts.CMFA_PKG
+
+    fun controlViaRoot(backend: String, start: Boolean): Boolean {
+        val web3 = backend == Consts.BACKEND_WEB3
+        val pkg = proxyPackage(backend)
+        val activity = if (web3) Consts.WEB3_ACTIVITY else Consts.CMFA_ACTIVITY
+        val action = if (web3) {
+            if (start) Consts.WEB3_START else Consts.WEB3_STOP
+        } else {
+            if (start) Consts.CMFA_ACTION_START else Consts.CMFA_ACTION_STOP
+        }
+        val output = shellOutput("am start --user 0 -n $pkg/$activity -a $action") ?: return false
+        return !output.contains("error", true) && !output.contains("exception", true) &&
+            !output.contains("permission denial", true)
+    }
+
+    fun grantVpnPermission(backend: String = Consts.BACKEND_CMFA): Boolean =
+        shell("appops set --user 0 ${proxyPackage(backend)} ACTIVATE_VPN allow")
 
     fun writeDaemonConf(context: Context) {
         try {
@@ -57,9 +74,11 @@ object CmfaControl {
             val grace = prefs.getInt(Consts.KEY_GRACE_SEC, Consts.DEFAULT_GRACE_SEC)
             val idle = prefs.getInt(Consts.KEY_IDLE_KBPS, Consts.DEFAULT_IDLE_KBPS)
             val onlyOurs = if (prefs.getBoolean(Consts.KEY_ONLY_OURS, true)) "1" else "0"
-            File(context.filesDir, CONF_NAME).writeText(
-                "enabled=$enabled\ntargets=$targets\ngrace=$grace\nidle=$idle\nonlyours=$onlyOurs\n"
-            )
+            val backend = if (prefs.getString(Consts.KEY_BACKEND, Consts.BACKEND_CMFA) ==
+                Consts.BACKEND_WEB3) Consts.BACKEND_WEB3 else Consts.BACKEND_CMFA
+            val temp = File(context.filesDir, "$CONF_NAME.tmp")
+            temp.writeText("enabled=$enabled\ntargets=$targets\ngrace=$grace\nidle=$idle\nonlyours=$onlyOurs\nbackend=$backend\n")
+            check(temp.renameTo(File(context.filesDir, CONF_NAME)))
         } catch (e: Exception) {
             Log.w("AutoProxyLSP", "writeDaemonConf failed", e)
         }
@@ -81,11 +100,12 @@ object CmfaControl {
                 .bufferedReader().use { it.readText() }
             val f = File(context.filesDir, "autoproxy_lsp.sh")
             f.writeText(script)
-            shell("cp ${f.absolutePath} $BOOT_SCRIPT_PATH && chmod 755 $BOOT_SCRIPT_PATH")
+            if (keepaliveDaemonRunning() && !shell(
+                "kill \$(cat $DAEMON_PIDFILE) && rm -f $DAEMON_PIDFILE $STATE_PATH"
+            )) return false
+            if (!shell("cp ${f.absolutePath} $BOOT_SCRIPT_PATH && chmod 755 $BOOT_SCRIPT_PATH")) return false
             writeDaemonConf(context)
-            val installed = bootScriptInstalled()
-            if (installed) startKeepaliveDaemon()
-            installed
+            bootScriptInstalled() && startKeepaliveDaemon()
         } catch (e: Exception) {
             Log.w("AutoProxyLSP", "installBootScript failed", e)
             false
