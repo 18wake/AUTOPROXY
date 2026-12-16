@@ -20,6 +20,7 @@ WD=com.autoproxy.lsp/com.autoproxy.lsp.WatchdogService
 ever=0; ingrace=0; deadline=0; lastbytes=-1; lasttime=0; rate=0
 ours=0; pending_until=0; next_attempt=0; fg=""; prev=""; previous_backend=""
 vpn_iface=""; vpn_present=0; vpn_known=0; vpn_selected=0; attempted=0; last_probe=""
+focus_candidate=""; focus_count=0; last_active=""
 
 log() { echo "$(date '+%m-%d %H:%M:%S') [I] $1" >> "$LOG" 2>/dev/null; }
 
@@ -125,19 +126,51 @@ stop_proxy() {
   return 1
 }
 
+# Extract only a component from an authoritative focus field. Never scan task
+# affinity/base intents or every resumed activity (multiple tasks may be resumed).
+focus_package() {
+  awk -v field="$1" '
+    $0 ~ ("^[[:space:]]*" field "[[:space:]]*[:=]") {
+      for (i=1; i<NF; i++) {
+        if ($i ~ /^u[0-9]+$/ && $(i+1) ~ /^[a-zA-Z0-9_.]+\//) {
+          p=$(i+1); sub(/\/.*/, "", p); print p; exit
+        }
+      }
+    }'
+}
+
 detect() {
-  out=$(dumpsys activity activities 2>/dev/null)
-  focused=$(echo "$out" | grep "topDisplayFocusedRootTask=")
-  fg=""
+  # Current focused window is preferable on HyperOS recents/launcher transitions.
+  window_dump=$(dumpsys window displays 2>/dev/null)
+  active=$(printf '%s\n' "$window_dump" | focus_package 'mCurrentFocus')
+  source=window
+  if [ -z "$active" ]; then
+    activity_dump=$(dumpsys activity activities 2>/dev/null)
+    active=$(printf '%s\n' "$activity_dump" | focus_package '(mTopResumedActivity|topResumedActivity)')
+    source=top-resumed
+  fi
+  if [ -z "$active" ]; then
+    # Unknown is not foreground or background. Do not reset a grace timer.
+    focus_candidate=""; focus_count=0
+    return 1
+  fi
+  if [ "$active" != "$last_active" ]; then
+    log "当前焦点: $active ($source)"
+    last_active="$active"
+  fi
+  candidate=""
   for tg in $targets; do
-    case "$tg" in *[!a-zA-Z0-9_.]*) continue ;; esac
-    if echo "$out" | grep -qE "ResumedActivity: ActivityRecord\{[^ ]+ u[0-9]+ $tg/"; then
-      fg="$fg $tg"
-    elif echo "$focused" | grep -qE "I=$tg/|A=[0-9]+:$tg}"; then
-      fg="$fg $tg"
-    fi
+    [ "$active" = "$tg" ] && { candidate="$tg"; break; }
   done
-  fg=$(echo $fg)
+  # Require two consecutive matching polls before changing session state.
+  if [ "$candidate" != "$focus_candidate" ]; then
+    focus_candidate="$candidate"; focus_count=1
+  elif [ "$focus_count" -lt 2 ]; then
+    focus_count=$((focus_count + 1))
+  fi
+  if [ "$focus_count" -ge 2 ]; then fg="$candidate"; fi
+  # While a transition is being confirmed, avoid both start and stop actions.
+  [ "$focus_count" -ge 2 ]
 }
 
 sample_traffic() {
@@ -182,6 +215,7 @@ while true; do
   if [ "$backend" != "$previous_backend" ]; then
     ours=0; pending_until=0; next_attempt=0; ever=0; ingrace=0; prev=""; stop_pending=0
     previous_backend=$backend; attempted=0; last_probe=""
+    fg=""; focus_candidate=""; focus_count=0; last_active=""
     log "当前代理后端: $backend"
   fi
   probe_vpn
@@ -205,9 +239,10 @@ while true; do
   [ "$now" -gt "$pending_until" ] && pending_until=0
   if [ "$enabled" != 1 ]; then
     fg=""; prev=""; ever=0; ingrace=0; pending_until=0; ours=0; stop_pending=0; attempted=0
+    focus_candidate=""; focus_count=0; last_active=""
     write_state; sleep 2; continue
   fi
-  detect
+  if ! detect; then write_state; sleep 2; continue; fi
   if [ "$fg" != "$prev" ]; then
     for p in $fg; do
       case " $prev " in *" $p "*) ;; *) log "$(label "$p") 进入前台" ;; esac
