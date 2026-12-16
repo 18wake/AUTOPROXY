@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
@@ -24,8 +24,18 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Install SDK
-        run: sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+          log-accepted-android-sdk-licenses: 'false'
+
+      - name: Verify SDK and daemon syntax
+        run: |
+          sdkmanager --version
+          test -f "$ANDROID_HOME/platforms/android-36/android.jar"
+          test -d "$ANDROID_HOME/build-tools/36.0.0"
+          sh -n app/src/main/res/raw/autoproxy_daemon.sh
 
       - name: Build APK
         run: bash gradlew assembleDebug
