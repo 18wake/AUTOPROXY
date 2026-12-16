@@ -19,7 +19,7 @@ WD=com.autoproxy.lsp/com.autoproxy.lsp.WatchdogService
 # Ownership is deliberately session-local: never trust an old persisted marker.
 ever=0; ingrace=0; deadline=0; lastbytes=-1; lasttime=0; rate=0
 ours=0; pending_until=0; next_attempt=0; fg=""; prev=""; previous_backend=""
-vpn_iface=""; vpn_present=0; vpn_known=0
+vpn_iface=""; vpn_present=0; vpn_known=0; vpn_selected=0; attempted=0; last_probe=""
 
 log() { echo "$(date '+%m-%d %H:%M:%S') [I] $1" >> "$LOG" 2>/dev/null; }
 
@@ -58,29 +58,48 @@ read_conf() {
 # Only accept a VPN network explicitly associated with the selected package's UID.
 # Android/OEM dump formats vary: ambiguous VPNs are never stopped or replaced.
 probe_vpn() {
-  vpn_iface=""; vpn_present=0; vpn_known=0
-  uid=$(cmd package list packages -U --user current "$pkg" 2>/dev/null | awk -v p="package:$pkg" '$1==p {sub(/^uid:/,"",$2); print $2; exit}')
+  vpn_iface=""; vpn_present=0; vpn_known=0; vpn_selected=0
+  user=$(am get-current-user 2>/dev/null)
+  case "$user" in ''|*[!0-9]*) return ;; esac
+  uid=$(cmd package list packages -U --user "$user" "$pkg" 2>/dev/null | awk -v p="package:$pkg" '$1==p {sub(/^uid:/,"",$2); print $2; exit}')
   out=$(dumpsys connectivity 2>/dev/null) || return
   [ -n "$out" ] || return
+  all_agents=$(printf '%s\n' "$out" | grep 'NetworkAgentInfo')
+  [ -n "$all_agents" ] || return
   vpn_known=1
-  agents=$(printf '%s\n' "$out" | grep 'NetworkAgentInfo' | grep -E 'Transports: VPN([ |,]|$)' )
-  [ -n "$agents" ] && vpn_present=1
-  if ip link show 2>/dev/null | grep -qE '^[0-9]+: (tun|ppp)[0-9]+[:@]'; then vpn_present=1; fi
-  case "$uid" in ''|*[!0-9]*) return ;; esac
-  vpn_iface=$(printf '%s\n' "$agents" | awk -v u="$uid" '
-    $0 ~ ("OwnerUid: " u "([^0-9]|$)") && /InterfaceName: / {
-      sub(/^.*InterfaceName: /,""); sub(/[^a-zA-Z0-9_.-].*$/,""); print; exit
+  agents=$(printf '%s\n' "$all_agents" | awk '
+    /Transports:/ {
+      t=$0; sub(/^.*Transports:[[:space:]]*/,"",t); sub(/[[:space:]].*$/,"",t)
+      if (t ~ /(^|\|)VPN(\||$)/) print
     }')
+  [ -n "$agents" ] && vpn_present=1
+  # A live tunnel without a recognized network is ambiguous; never launch over it.
+  tunnels=$(ip link show 2>/dev/null | awk '$2 ~ /^(tun|ppp)[0-9]+[:@]/ {sub(/[:@].*$/,"",$2); print $2}')
+  [ -n "$tunnels" ] && vpn_present=1
+  case "$uid" in ''|*[!0-9]*) return ;; esac
+  selected=$(printf '%s\n' "$agents" | awk -v u="$uid" '
+    $0 ~ ("OwnerUid:[[:space:]]*" u "([^0-9]|$)") ||
+    $0 ~ ("AdminUids:[[:space:]]*\\[[[:space:]]*" u "[[:space:]]*\\]") {print}
+  ')
+  [ -n "$selected" ] || return
+  vpn_selected=1
+  vpn_iface=$(printf '%s\n' "$selected" | awk '
+    /InterfaceName: / {sub(/^.*InterfaceName: /,""); sub(/[^a-zA-Z0-9_.-].*$/,""); print; exit}
+  ')
   if [ -n "$vpn_iface" ]; then
     ip link show dev "$vpn_iface" >/dev/null 2>&1 || vpn_iface=""
   fi
+  # Connection state is independent of interface resolution.
+  # If the interface is unavailable, keep VPN up rather than assume idle.
 }
 
 start_proxy() {
   [ "$now" -ge "$next_attempt" ] || return
+  if [ "$backend" = web3 ] && [ "$attempted" = 1 ]; then return; fi
   next_attempt=$((now + 20))
   [ "$vpn_known" = 1 ] && [ "$vpn_present" = 0 ] || return
   [ -n "$uid" ] || { log "所选代理未安装或无法识别 UID: $pkg"; return; }
+  attempted=1
   log "请求启动 $backend 代理"
   result=$(am start --user current -n "$component" -a "$start_action" 2>&1)
   if [ $? -eq 0 ] && ! printf '%s\n' "$result" | grep -qiE 'error|exception|denial|not allowed'; then
@@ -91,7 +110,7 @@ start_proxy() {
 }
 
 stop_proxy() {
-  [ -n "$vpn_iface" ] || return 1
+  [ "$vpn_selected" = 1 ] && [ -n "$vpn_iface" ] || return 1
   log "后台空闲已确认，请求关闭 $backend 代理"
   if [ "$backend" = web3 ]; then
     result=$(am broadcast --user current -n "$receiver" 2>&1)
@@ -136,13 +155,17 @@ sample_traffic() {
 }
 
 write_state() {
-  p=0; [ -n "$vpn_iface" ] && p=1
+  p=$vpn_selected
   rem=0; [ "$ingrace" = 1 ] && rem=$((deadline - now))
   [ "$rem" -lt 0 ] && rem=0
   {
     echo "backend=$backend"
     echo "fg=$fg"
     echo "proxy=$p"
+    echo "vpn_present=$vpn_present"
+    echo "vpn_iface=$vpn_iface"
+    echo "attempted=$attempted"
+    echo "pending_until=$pending_until"
     echo "ingrace=$ingrace"
     echo "rate=$rate"
     echo "remain=$rem"
@@ -158,11 +181,16 @@ while true; do
   now=$(date +%s)
   if [ "$backend" != "$previous_backend" ]; then
     ours=0; pending_until=0; next_attempt=0; ever=0; ingrace=0; prev=""; stop_pending=0
-    previous_backend=$backend
+    previous_backend=$backend; attempted=0; last_probe=""
     log "当前代理后端: $backend"
   fi
   probe_vpn
-  if [ -n "$vpn_iface" ]; then
+  probe="$vpn_known/$vpn_present/$vpn_selected/$vpn_iface"
+  if [ "$probe" != "$last_probe" ]; then
+    log "VPN 探测: known=$vpn_known present=$vpn_present selected=$vpn_selected iface=${vpn_iface:-unknown}"
+    last_probe="$probe"
+  fi
+  if [ "$vpn_selected" = 1 ]; then
     if [ "$pending_until" -gt 0 ] && [ "$now" -le "$pending_until" ]; then
       ours=1; pending_until=0
       log "已确认所选代理 VPN 建立"
@@ -176,7 +204,7 @@ while true; do
   fi
   [ "$now" -gt "$pending_until" ] && pending_until=0
   if [ "$enabled" != 1 ]; then
-    fg=""; prev=""; ever=0; ingrace=0; pending_until=0; ours=0; stop_pending=0
+    fg=""; prev=""; ever=0; ingrace=0; pending_until=0; ours=0; stop_pending=0; attempted=0
     write_state; sleep 2; continue
   fi
   detect
@@ -191,7 +219,7 @@ while true; do
   fi
   if [ -n "$fg" ]; then
     ever=1; ingrace=0; stop_pending=0
-    if [ -z "$vpn_iface" ] && [ "$pending_until" = 0 ]; then start_proxy; fi
+    if [ "$vpn_selected" = 0 ] && [ "$pending_until" = 0 ]; then start_proxy; fi
   else
     if [ "$ever" = 1 ] && [ "$ingrace" = 0 ]; then
       ingrace=1; deadline=$((now + grace)); lastbytes=-1; rate=0
@@ -202,13 +230,13 @@ while true; do
       if [ "$rate" -gt "$idle" ] && [ "$deadline" -lt $((now + 30)) ]; then deadline=$((now + 30)); fi
       if [ "$now" -ge "$deadline" ]; then
         if [ -z "$vpn_iface" ]; then
-          if [ "$vpn_present" = 0 ] && [ "$vpn_known" = 1 ]; then ever=0; ingrace=0; else deadline=$((now + 30)); fi
+          if [ "$vpn_present" = 0 ] && [ "$vpn_known" = 1 ] && [ "$pending_until" = 0 ]; then ever=0; ingrace=0; attempted=0; else deadline=$((now + 30)); fi
         elif [ "$ours" = 1 ] || [ "$onlyours" != 1 ]; then
           stop_proxy && stop_pending=1
           deadline=$((now + 30))
         else
           log "未确认代理由本守护启动，保持运行"
-          ever=0; ingrace=0
+          ever=0; ingrace=0; attempted=0
         fi
       fi
     fi
